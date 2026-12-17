@@ -22,3 +22,5 @@ __pycache__/
 # Local backups of Claude settings live outside this repo, belt-and-suspenders:
 *-settings.json
 *-settings.json.bak-*
+
+.sr-bench/
