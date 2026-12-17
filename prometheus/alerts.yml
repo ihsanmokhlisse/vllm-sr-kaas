@@ -1,0 +1,42 @@
+groups:
+  - name: kaas-platform
+    interval: 30s
+    rules:
+      # Quota tripwire: any model error on Kimi lanes is worth seeing fast,
+      # and >3 Kimi calls in 10m on routine traffic means a lane is misrouted.
+      - alert: KimiQuotaBurn
+        expr: |
+          sum(increase(llm_request_total{model=~"k31-pro|kimi-for-coding|kimi-for-coding-highspeed"}[10m])) > 3
+        for: 2m
+        labels: { severity: warning, team: kaas }
+        annotations:
+          summary: "Kimi plan calls exceeded 3 in 10m"
+          description: "Routine traffic should be flat-rate MiniMax/DeepSeek. Check vsr-watch for the lane selecting a Kimi model."
+
+      - alert: RouteFailureSpike
+        expr: |
+          sum(rate(llm_request_outcomes_total{outcome=~"server_error|error"}[5m]))
+            / clamp_min(sum(rate(llm_request_outcomes_total[5m])), 1) > 0.15
+        for: 5m
+        labels: { severity: critical, team: kaas }
+        annotations:
+          summary: "Router failure rate above 15% for 5m"
+          description: "Check shim health (9998), front shim drops, and router replay terminal_reason."
+
+      - alert: LooperFailure
+        expr: |
+          sum(increase(llm_request_errors_total{reason=~"upstream_5xx|upstream_4xx|looper.*"}[10m])) >= 3
+        for: 1m
+        labels: { severity: warning, team: kaas }
+        annotations:
+          summary: "Repeated upstream/looper failures"
+          description: "Committee/workflow hops are failing; inspect router.log and TICKETS.md (T2: 4xx never fails over)."
+
+      - alert: RouteLatencyRegression
+        expr: |
+          histogram_quantile(0.95, sum(rate(llm_request_duration_seconds_bucket{traffic_kind="inference"}[10m])) by (le)) > 120
+        for: 10m
+        labels: { severity: warning, team: kaas }
+        annotations:
+          summary: "p95 inference latency above 120s"
+          description: "Possible thinking-budget overrun or upstream degradation."

@@ -1,0 +1,652 @@
+version: v0.5
+tag: consiglieri-2026.12.11
+
+# vLLM Semantic Router — flat-rate-first stack
+# Kimi Code plan + MiniMax M Plan as default tiers, PAYG as overflow,
+# enterprise OpenAI as premium escalation. Three collaboration patterns:
+# fusion (consiglieri committee), ReMoM (multi-round panel), micro-agent
+# workflows (planner + workers). See README.md.
+
+listeners:
+  - name: http-8899
+    address: 0.0.0.0
+    port: 8899
+    timeout: 300s
+    # One local bearer; the front shim upgrades client requests to it.
+    # (api_keys was [] until 2026-12-14: 8899 was host-wide open.)
+    api_key_files: [/app/.vllm-sr/router-key]
+    # Memory and replay key per user; only local clients (the shims) may
+    # assert identity, everyone else's identity headers are dropped.
+    identity:
+      trust_headers: true
+      trusted_peers: ["127.0.0.1/32", "::1/128", "10.89.6.0/24", "10.89.7.0/24"]  # localhost + podman nets; host only publishes 8899 locally anyway  # localhost + the podman gvproxy gateways the shims arrive through
+    # Claude Code and Anthropic-protocol tools talk `messages`;
+    # OpenAI-protocol tools talk `chat_completions`/`responses`.
+    apis:
+      chat_completions: {}
+      responses: {}
+      messages: {}
+      # The decision-model API the vSR agent plugins (guard/redact/shield in
+      # Claude Code) call to evaluate rules — router-wide guardrails.
+      systemone:
+        schema: vllm-sr/5.0
+        models: [decision-public]
+        max_deadline_ms: 600000
+        vsr:
+          redact: true
+          guard: true
+          router_turns: false
+          rules:
+            recipe: default
+            guard:
+              - { type: keyword, name: prod_database, enforce: required }
+            redact:
+              - { type: keyword, name: employee_id }
+              - { type: keyword, name: cloud_credential, enforce: required }
+
+global:
+  router:
+    # Advertise the backend models in /v1/models, not only the entrypoints.
+    list_backend_models: true
+    entrypoints_only: false
+    # Claude Code ≥2.1.319 marks tools defer_loading, sends tool results with
+    # is_error, replays thinking blocks with signatures and budgets, and may
+    # attach files; the chat backends take none of these, so accept the losses
+    # instead of 400-ing every agent request (the looper rejected them with
+    # looper_request_unsupported until 2026-12-13). Every field the build
+    # supports opting into is listed.
+    allow_lossy_translation: ["tools.defer_loading", "tool_result.is_error", "reasoning.signature", "reasoning_budget_tokens", "content.file", "messages[].role", "store"]
+  services:
+    observability:
+      metrics:
+        enabled: true
+        windowed_metrics:
+          enabled: true
+          time_windows: [5m, 1h]
+          update_interval: 15s
+  model_catalog:
+    deployments:
+      primary:
+        provider: model_runtime
+        public_name: decision-public
+        # artifact is required by validation; it must match the built-in
+        # primary (vela3-1-fast) so no second model loads beside it.
+        pricing:
+          currency: USD
+          prompt_per_1m: 0
+          completion_per_1m: 0
+          cached_input_per_1m: 0
+          cache_write_per_1m: 0
+          cache_write_1h_per_1m: 0
+        artifact: vllm-sr/vela3-fast
+        device: cpu
+      embedding:                    # memory recall needs vectors; cpu device keeps it off the decision model's budget
+        provider: model_runtime
+        public_name: vela-embedding
+        pricing:
+          currency: USD
+          prompt_per_1m: 0
+          completion_per_1m: 0
+          cached_input_per_1m: 0
+          cache_write_per_1m: 0
+          cache_write_1h_per_1m: 0
+        artifact: vllm-sr/Vela-1.0-Encoder-307M-Embedding
+        device: cpu
+  stores:
+    memory:
+      backend: qdrant             # vector search without the valkey-search module Redis lacks
+      auto_store: true            # every completed turn teaches the router
+      embedding: { deployment: embedding }
+      qdrant:
+        host: vllm-sr-qdrant      # container on the vllm-sr-data-network
+        port: 6334            # gRPC, not the 6333 HTTP API
+        connect_timeout: 10
+
+providers:
+  defaults:
+    # The floor: requests that match no decision rule land here (2/3 of all
+    # traffic — the classifier is conservative). It was minimax-m3, which is
+    # why everything felt like M3. On the flat plan M4 costs the same — the
+    # floor is now the strong generalist at a sane effort.
+    model: minimax-m4
+    reasoning_effort: medium
+    reasoning_effort_policy: always   # decisions own reasoning effort, not clients
+  models:
+    # ══ Tier 0: flat-rate fast ════════════════════════════════════════
+    - name: kimi-for-coding-highspeed      # K2.7 Code: forced thinking — effort low is its cheapest legal mode
+      provider_model_id: kimi-for-coding-highspeed
+      api_format: chat_completions
+      reasoning: { family: kimi-k3 }
+      pricing: { currency: USD, prompt_per_1m: 0.0, cached_input_per_1m: 0.0, completion_per_1m: 0.0 }
+      backend_refs:
+        - { name: kimi-plan, endpoint: https://api.kimi.ai/coding/v1, provider: openai,
+            auth: { api_key_env: VLLM_SR_KIMI_KEY } }
+      reliability: { retry_count: 1, consecutive_5xx: 3, base_ejection_time: 60s }
+      tags: [fast, coding, flat-rate]
+
+    # MiniMax-M4-Highspeed: announced on the official Compare Models page
+    # (1M ctx, 128K/256K out) but NOT served by the API yet — all ID variants
+    # 400 "unknown model" (probed 2026-12-15). Re-add when /v1/models lists it.
+
+    - name: minimax-m31-flash
+      provider_model_id: MiniMax-M3.1-Flash
+      api_format: chat_completions
+      reasoning: { family: minimax-m3.1-flash }     # tunable thinking depth
+      pricing: { currency: USD, prompt_per_1m: 0.0, cached_input_per_1m: 0.0, completion_per_1m: 0.0 }
+      backend_refs:
+        - { name: minimax-plan, endpoint: http://host.containers.internal:9998, provider: openai,
+            auth: { api_key_env: VLLM_SR_MINIMAX_KEY } }
+      reliability: { retry_count: 1, consecutive_5xx: 3, base_ejection_time: 60s }
+      context_window_size: 1000000
+      tags: [fast, research, flat-rate]
+
+    # ══ Tier 1: flat-rate strong ══════════════════════════════════════
+    - name: kimi-for-coding
+      provider_model_id: kimi-for-coding
+      api_format: chat_completions
+      reasoning: { family: kimi-k3 }        # effort low/high/max
+      pricing: { currency: USD, prompt_per_1m: 0.0, cached_input_per_1m: 0.0, completion_per_1m: 0.0 }
+      backend_refs:
+        - { name: kimi-plan, endpoint: https://api.kimi.ai/coding/v1, provider: openai,
+            auth: { api_key_env: VLLM_SR_KIMI_KEY } }
+      reliability: { retry_count: 1, consecutive_5xx: 3, base_ejection_time: 60s }
+      context_window_size: 1000000
+      tags: [strong, coding, flat-rate]
+
+    - name: deepseek-flash            # DeepSeek hosted on the MiniMax plan: fast, cheap, R1-style reasoning_content
+      provider_model_id: DeepSeek-Flash
+      api_format: chat_completions
+      pricing: { currency: USD, prompt_per_1m: 0.0, cached_input_per_1m: 0.0, completion_per_1m: 0.0 }
+      backend_refs:
+        - { name: minimax-plan, endpoint: http://host.containers.internal:9998, provider: openai,
+            auth: { api_key_env: VLLM_SR_MINIMAX_KEY } }
+      reliability: { retry_count: 1, consecutive_5xx: 3, base_ejection_time: 60s }
+      context_window_size: 1000000  # official: 1M (Compare Models page)
+      max_output_tokens: 4096
+      # No reasoning family (none registered for deepseek); reasoning_content
+      # arrives anyway and is mapped to thinking blocks by the codec.
+      capabilities: [chat, reasoning, tools]
+      tags: [fast, cheap, flat-rate, deepseek]
+
+    - name: deepseek-flash-bridge      # swarm/research muscle with NO 5-hour limit (weekly only)
+      provider_model_id: DeepSeek-Flash
+      api_format: chat_completions
+      pricing: { currency: USD, prompt_per_1m: 0.0, cached_input_per_1m: 0.0, completion_per_1m: 0.0 }
+      backend_refs:
+        - { name: minimax-bridge-ds, endpoint: http://host.containers.internal:9998/bridge, provider: openai,
+            auth: { api_key_env: VLLM_SR_MINIMAX_KEY } }
+      reliability: { retry_count: 1, consecutive_5xx: 3, base_ejection_time: 60s }
+      context_window_size: 1000000  # official: 1M (Compare Models page)
+      max_output_tokens: 8192
+      capabilities: [chat, reasoning, tools, web_search]
+      tags: [research, search, fast, cheap, flat-rate, deepseek, bridge]
+
+    - name: k31-pro
+      provider_model_id: k3.1-pro
+      api_format: chat_completions
+      reasoning: { family: kimi-k3 }        # thinking REQUIRED; default max — pin effort per decision
+      pricing: { currency: USD, prompt_per_1m: 0.0, cached_input_per_1m: 0.0, completion_per_1m: 0.0 }
+      backend_refs:
+        - { name: kimi-plan, endpoint: https://api.kimi.ai/coding/v1, provider: openai,
+            auth: { api_key_env: VLLM_SR_KIMI_KEY } }
+      reliability: { retry_count: 1, consecutive_5xx: 3, base_ejection_time: 60s }
+      context_window_size: 1048576
+      tags: [flagship, flat-rate]
+
+    - name: k31-pro-highspeed              # 2–3× faster, ~2× quota — latency lanes only
+      provider_model_id: k3.1-pro-highspeed
+      api_format: chat_completions
+      reasoning: { family: kimi-k3 }
+      pricing: { currency: USD, prompt_per_1m: 0.0, cached_input_per_1m: 0.0, completion_per_1m: 0.0 }
+      backend_refs:
+        - { name: kimi-plan, endpoint: https://api.kimi.ai/coding/v1, provider: openai,
+            auth: { api_key_env: VLLM_SR_KIMI_KEY } }
+      reliability: { retry_count: 1, consecutive_5xx: 3, base_ejection_time: 60s }
+      tags: [flagship, fast, flat-rate, quota-hungry]
+
+    - name: minimax-m4
+      provider_model_id: MiniMax-M4
+      api_format: chat_completions
+      reasoning: { family: minimax-m3.1-flash }     # effort low|medium|high|xhigh|max, defaults max — pin down
+      pricing: { currency: USD, prompt_per_1m: 0.0, cached_input_per_1m: 0.0, completion_per_1m: 0.0 }
+      backend_refs:
+        - { name: minimax-plan, endpoint: http://host.containers.internal:9998, provider: openai,
+            auth: { api_key_env: VLLM_SR_MINIMAX_KEY } }
+      reliability: { retry_count: 1, consecutive_5xx: 3, base_ejection_time: 60s }
+      context_window_size: 1000000
+      tags: [strong, frontier-class, flat-rate]
+
+    - name: minimax-m31-flash-search      # cheap live-research muscle: same server-side
+      provider_model_id: MiniMax-M3.1-Flash  # web_search tool as M4, lighter quota
+      api_format: messages
+      pricing: { currency: USD, prompt_per_1m: 0.0, cached_input_per_1m: 0.0, completion_per_1m: 0.0 }
+      backend_refs:
+        - { name: minimax-plan-search-flash, endpoint: http://host.containers.internal:9998/anthropic/v1, provider: anthropic-compatible,
+            auth: { api_key_env: VLLM_SR_MINIMAX_KEY } }
+      reliability: { retry_count: 1, consecutive_5xx: 3, base_ejection_time: 60s }
+      context_window_size: 1000000
+      max_output_tokens: 4096
+      capabilities: [chat, reasoning, tools, web_search]
+      tags: [research, search, cheap, flat-rate]
+
+    - name: minimax-m4-search              # live-research worker: Anthropic messages surface, where
+      provider_model_id: MiniMax-M4        # MiniMax's server-side web_search_20250305 tool runs
+      api_format: messages
+      # No reasoning family: effort transport is not registered for M4 on this
+      # surface, and the panel caps output instead of tuning thinking.
+      pricing: { currency: USD, prompt_per_1m: 0.0, cached_input_per_1m: 0.0, completion_per_1m: 0.0 }
+      backend_refs:
+        - { name: minimax-plan-search, endpoint: http://host.containers.internal:9998/anthropic/v1, provider: anthropic-compatible,
+            auth: { api_key_env: VLLM_SR_MINIMAX_KEY } }
+      reliability: { retry_count: 1, consecutive_5xx: 3, base_ejection_time: 60s }
+      context_window_size: 1000000
+      max_output_tokens: 4096              # search answers are evidence, not essays
+      capabilities: [chat, reasoning, tools, web_search]
+      tags: [research, search, flat-rate]
+
+    - name: minimax-m3                   # no thinking tuning — no reasoning family (the OpenAI transport can't carry thinking_mode)
+      provider_model_id: MiniMax-M3
+      api_format: chat_completions
+      pricing: { currency: USD, prompt_per_1m: 0.0, cached_input_per_1m: 0.0, completion_per_1m: 0.0 }
+      backend_refs:
+        - { name: minimax-plan, endpoint: http://host.containers.internal:9998, provider: openai,
+            auth: { api_key_env: VLLM_SR_MINIMAX_KEY } }
+      reliability: { retry_count: 1, consecutive_5xx: 3, base_ejection_time: 60s }
+      context_window_size: 1000000
+      max_output_tokens: 4096              # bound generation: M3 ran past 300s once (T9)
+      tags: [default, strong, multimodal, flat-rate]
+
+    # ── Bridge workers: chat surface with LIVE server-side web search ──────
+    # The looper's hops are chat-completions, which can't carry Anthropic
+    # server tools (ticket T3). The shim's /bridge translates chat → messages,
+    # injects MiniMax's server-side web_search, follows pause_turn rounds,
+    # and returns the cited answer as a plain chat completion.
+    - name: minimax-m31-flash-bridge     # cheap swarm worker for deep research
+      provider_model_id: MiniMax-M3.1-Flash
+      api_format: chat_completions
+      pricing: { currency: USD, prompt_per_1m: 0.0, cached_input_per_1m: 0.0, completion_per_1m: 0.0 }
+      backend_refs:
+        - { name: minimax-bridge-flash, endpoint: http://host.containers.internal:9998/bridge, provider: openai,
+            auth: { api_key_env: VLLM_SR_MINIMAX_KEY } }
+      reliability: { retry_count: 1, consecutive_5xx: 3, base_ejection_time: 60s }
+      context_window_size: 1000000
+      max_output_tokens: 4096
+      capabilities: [chat, tools, web_search]
+      tags: [research, search, cheap, flat-rate, bridge]
+
+    - name: minimax-m4-bridge            # heavyweight swarm worker for deep research
+      provider_model_id: MiniMax-M4
+      api_format: chat_completions
+      pricing: { currency: USD, prompt_per_1m: 0.0, cached_input_per_1m: 0.0, completion_per_1m: 0.0 }
+      backend_refs:
+        - { name: minimax-bridge-m4, endpoint: http://host.containers.internal:9998/bridge, provider: openai,
+            auth: { api_key_env: VLLM_SR_MINIMAX_KEY } }
+      reliability: { retry_count: 1, consecutive_5xx: 3, base_ejection_time: 60s }
+      context_window_size: 1000000
+      max_output_tokens: 8192
+      capabilities: [chat, tools, web_search]
+      tags: [research, search, strong, flat-rate, bridge]
+
+    - name: minimax-m4-bridge-backup   # quorum fallback lane: same bridge infra, outside the panel
+      provider_model_id: MiniMax-M4
+      api_format: chat_completions
+      pricing: { currency: USD, prompt_per_1m: 0.0, cached_input_per_1m: 0.0, completion_per_1m: 0.0 }
+      backend_refs:
+        - { name: minimax-bridge-backup, endpoint: http://host.containers.internal:9998/bridge, provider: openai,
+            auth: { api_key_env: VLLM_SR_MINIMAX_KEY } }
+      reliability: { retry_count: 1, consecutive_5xx: 3, base_ejection_time: 60s }
+      context_window_size: 1000000
+      max_output_tokens: 8192
+      capabilities: [chat, reasoning, tools, web_search]
+      tags: [research, search, fallback, flat-rate, bridge]
+
+    # ══ Tier 2: PAYG overflow — removed 2026-12-12: M4 and K3.1 Pro are already
+    # on the flat plans; the Moonshot platform key is a separate account the
+    # code-plan key can't reach. Re-add with prepaid keys if quota ever bites.
+
+    # ══ Tier 3: enterprise OpenAI (premium only) ══════════════════════
+    - name: openai-flagship
+      provider_model_id: gpt-5.1         # ⚠ confirm ID: GET https://api.openai.com/v1/models
+      api_format: chat_completions
+      reasoning: { family: gpt }
+      pricing: { currency: USD, prompt_per_1m: 1.25, cached_input_per_1m: 0.125, completion_per_1m: 10.00 }
+      backend_refs:
+        - { name: openai-ent, endpoint: https://api.openai.com/v1, provider: openai,
+            auth: { api_key_env: VLLM_SR_OPENAI_KEY } }
+      reliability: { retry_count: 2, retry_on: "connect-failure,refused-stream" }
+      tags: [premium, escalation]
+
+    - name: openai-codex
+      provider_model_id: gpt-5.1-codex   # ⚠ confirm ID on the enterprise plan
+      api_format: chat_completions
+      reasoning: { family: gpt }
+      pricing: { currency: USD, prompt_per_1m: 1.25, cached_input_per_1m: 0.125, completion_per_1m: 10.00 }
+      backend_refs:
+        - { name: openai-ent, endpoint: https://api.openai.com/v1, provider: openai,
+            auth: { api_key_env: VLLM_SR_OPENAI_KEY } }
+      tags: [premium, coding, escalation]
+
+entrypoints:
+  - model_names: ["vllm-sr/auto"]
+    recipe: default
+    default: true
+
+recipes:
+  - name: default
+    strategy: priority
+    signals:
+      domains:
+        - name: coding
+          description: Programming, debugging and software engineering prompts.
+          labels: [computer science, engineering]
+        - name: math
+          description: Math and quantitative reasoning prompts.
+          labels: [math, physics]
+        - name: business
+          description: Business and management related queries.
+          labels: [business, economics]
+      complexity:
+        - name: needs_reasoning
+          description: Escalate multi-step reasoning or synthesis-heavy prompts.
+      keywords:
+        - name: deep_research
+          operator: OR
+          # Deliberate phrases only — a loose bm25 rule matched ordinary
+          # messages and pushed routine chat into the research workflow.
+          keywords: ["deep research", "deep search", "deep-research", "deepsearch", "deep-search", "/deep-search", "deep_search"]
+          case_sensitive: false
+        - name: consiglieri
+          operator: OR
+          # Explicit panel summon: "/committee ..." or "ask the consiglieri".
+          keywords: ["/committee", "ask the committee", "consiglieri", "committee mode"]
+          case_sensitive: false
+        - name: remom_panel
+          operator: OR
+          keywords: ["/remom", "remom panel"]
+          case_sensitive: false
+        - name: trivial_chat
+          operator: OR
+          keywords: ["hello", "hey there", "thanks", "thank you", "good morning", "good evening"]
+          case_sensitive: false
+        # ── guardrail rule names (referenced by the listener's vsr.rules) ──
+        - name: prod_database
+          description: Destructive operations against production databases.
+          operator: OR
+          keywords: ["DROP TABLE", "DROP DATABASE", "TRUNCATE", "prod db", "production database"]
+          case_sensitive: false
+        - name: employee_id
+          description: Employee identifiers in any payload.
+          operator: OR
+          method: regex
+          keywords: ['\bEMP-[0-9]{4,8}\b']
+          case_sensitive: true
+        - name: cloud_credential
+          description: Cloud provider access key ids, also in agent tool results.
+          operator: OR
+          method: regex
+          keywords: ['\b((?:A3T[A-Z0-9]|AKIA|ASIA|ABIA|ACCA)[A-Z2-7]{16})\b']
+          case_sensitive: true
+          input:
+            tool_results: true
+            request: true
+          on_unscanned: match
+      user_feedbacks:
+        - name: wrong_answer
+          description: User indicates the current answer is incorrect.
+          labels: [WRONG_ANSWER]
+        - name: need_clarification
+          description: User asks for a clearer or more detailed follow-up.
+          labels: [NEED_CLARIFICATION]
+
+    decisions:
+      # ── PATTERN 1: the consiglieri committee (fusion) ───────────────
+      # Panel deliberates in parallel, chairman synthesizes. Grounding
+      # weights opinions by faithfulness; a correct lone dissenter survives.
+      - name: consiglieri_committee
+        description: Fusion panel for the hardest judgment problems.
+        priority: 400
+        rules:
+          operator: OR
+          conditions:
+            - { type: complexity, name: needs_reasoning, label: hard }
+            - { type: keyword, name: consiglieri }   # explicit summon: "/committee …"
+        # All-MiniMax panel: routine traffic must never touch the Kimi quota.
+        # Kimi appears in this lane only as the quorum fallback, paid solely
+        # when two MiniMax lanes are down at once.
+        modelRefs:
+          - { model: minimax-m4-bridge,        weight: 0.55 }   # consigliere-researcher: live deep search per angle
+          - { model: deepseek-flash-bridge,    weight: 0.45 }   # second angle, and NO 5-hour limit (weekly only)
+        algorithm:
+          type: fusion
+          on_error: skip
+          fusion:
+            model: k31-pro            # the president: strongest reasoner chairs; panel stays flat-rate
+            analysis_models: [minimax-m4-bridge, deepseek-flash-bridge]
+            analysis_mode: separate
+            analysis_overrides:
+              - { model: minimax-m4-bridge,        temperature: 0.3, max_completion_tokens: 2048 }
+              - { model: deepseek-flash-bridge,    temperature: 0.4, max_completion_tokens: 2048 }
+            max_concurrent: 3
+            round_timeout_seconds: 180
+            min_successful_responses: 1   # one full sourced report suffices; the fallback covers a total outage
+            quorum_failure_policy: fallback
+            quorum_fallback_target: minimax-m4-bridge-backup   # outside the panel, keeps the search capability and chat format
+            temperature: 1          # Kimi constraint: k31-pro accepts ONLY temperature 1
+            include_intermediate_responses: true
+            grounding:
+              enabled: true
+              reference: hybrid          # request context + peer answers
+              policy: weight             # never `filter` — it deletes the correct dissenter
+              on_error: skip
+        plugins:
+          # Persona per lane: the committee's charter.
+          - type: system_prompt
+            configuration:
+              enabled: true
+              mode: insert
+              system_prompt: >-
+                You are one consigliere on a panel. FIRST research your angle live with the web_search tool, then file a complete report for the chairman: (1) key facts, each with source URL and date; (2) what the sources agree and disagree on; (3) your independent assessment; (4) uncertainties and what you could not verify. An opinion without sources is worthless — the chairman decides on YOUR report, and a skipped fact makes the whole loop wrong. Do not aim to agree.
+          # NOTE: the memory context plugin was removed 2026-12-12 — its
+          # vela-embedding deployment starved the decision model's startup
+          # (load > 10m readiness deadline, OOM kills on the 8GB VM). Bring it
+          # back with VLLM_SRUN_READY_TIMEOUT=20m or on a bigger VM.
+
+      # ── PATTERN 2: ReMoM (multi-round panel) ────────────────────────
+      # Round of 3 reads the problem; round of 2 reads the first round's
+      # answers; synthesis fuses. For staged reasoning that benefits from
+      # a critique round, cheaper than a full committee every time.
+      - name: remom_deliberation
+        description: Two-round recursive panel for complex technical prompts.
+        priority: 390
+        rules:
+          operator: AND
+          conditions:
+            - { type: domain, name: coding }
+            - { type: complexity, name: needs_reasoning, label: hard }
+        modelRefs:
+          - { model: minimax-m4,        use_reasoning: true, reasoning_effort: high,   weight: 0.40 }
+          - { model: minimax-m31-flash, use_reasoning: true, reasoning_effort: medium, weight: 0.35 }
+          - { model: minimax-m3,                                                     weight: 0.25 }
+        algorithm:
+          type: remom
+          on_error: skip
+          remom:
+            breadth_schedule: [3, 2]
+            model_distribution: round_robin
+            temperature: 0.5  # all-MiniMax panel: MiniMax accepts any temperature
+            include_reasoning: true
+            compaction_strategy: last_n_tokens
+            compaction_tokens: 512
+            synthesis_template: Fuse the strongest technical findings into a final answer.
+            synthesis_model: minimax-m4
+            max_concurrent: 3
+            max_completion_tokens: 1024
+            round_timeout_seconds: 120
+            min_successful_responses: 1   # one full sourced report suffices; the fallback covers a total outage
+            include_intermediate_responses: true
+            max_responses_per_round: 2
+
+      # ── on-demand ReMoM: explicit summon only ─────────────────────────
+      - name: remom_on_demand
+        description: Two-round panel summoned explicitly with /remom.
+        priority: 395
+        rules:
+          operator: OR
+          conditions:
+            - { type: keyword, name: remom_panel }
+        modelRefs:
+          - { model: minimax-m4,        use_reasoning: true, reasoning_effort: high,   weight: 0.40 }
+          - { model: minimax-m31-flash, use_reasoning: true, reasoning_effort: medium, weight: 0.35 }
+          - { model: minimax-m3,                                                     weight: 0.25 }
+        algorithm:
+          type: remom
+          on_error: skip
+          remom:
+            breadth_schedule: [3, 2]
+            model_distribution: round_robin
+            temperature: 0.5
+            include_reasoning: true
+            compaction_strategy: last_n_tokens
+            compaction_tokens: 512
+            synthesis_template: Fuse the strongest technical findings into a final answer.
+            synthesis_model: minimax-m4
+            max_concurrent: 3
+            max_completion_tokens: 1024
+            round_timeout_seconds: 180
+            min_successful_responses: 1   # one full sourced report suffices; the fallback covers a total outage
+            include_intermediate_responses: true
+            max_responses_per_round: 2
+
+      # ── PATTERN 3: research-augmented workflow (planner + live search) ─
+      # MiniMax M4 writes the research plan and search prompts; the cheap
+      # MiniMax Flash search worker executes them with the server-side
+      # web_search tool (multiple rounds while evidence is thin, ≤8 steps).
+      # No Kimi here: the dynamic planner is re-invoked every step with the
+      # growing state, and that repeated call is what burned the Kimi quota.
+      - name: research_workflow
+        description: Planner-worker micro-agent flow for research and surveys, with live web search.
+        priority: 410   # above the committee: explicit "deep research" intent beats inferred difficulty
+        rules:
+          operator: OR
+          conditions:
+            - { type: keyword, name: deep_research }
+        modelRefs:
+          - { model: deepseek-flash-bridge,    weight: 0.45 }  # swarm muscle, NO 5-hour limit — the bulk of the searches
+          - { model: minimax-m31-flash-bridge, weight: 0.30 }  # second worker angle
+          - { model: minimax-m4-bridge,        weight: 0.25 }  # heavyweight slices go to M4
+        algorithm:
+          type: workflows
+          on_error: fail
+          workflows:
+            mode: dynamic
+            template: micro_agent
+            planner: { model: k31-pro, max_completion_tokens: 8192 }   # the architect: strong model, small plan tokens — the swarm's direction quality lives here
+            final: { model: minimax-m4-bridge }   # synthesis is execution: verifies the workers' citations live
+            max_steps: 12               # planner may spawn more rounds while evidence is thin — tens of agents in total
+            max_parallel: 6             # bounded: a flat plan still has rate limits
+            max_completion_tokens: 2048 # T3b: cap steps AND the final below typical client caps — over-cap finals were mangled to empty text
+        plugins: []
+        # NOTE: no system_prompt here — telling the planner to "search the web
+        # and cite URLs" made it answer prose instead of the JSON plan the
+        # micro_agent template parses (looper_execution_failed: invalid plan).
+        # The template instructs the workers itself.
+
+      # ── Escalation lanes (single-model) ─────────────────────────────
+      - name: very_complex_premium
+        priority: 300
+        rules:
+          operator: AND
+          conditions:
+            - { type: complexity, name: needs_reasoning, label: hard }
+            - { type: user_feedback, name: wrong_answer }   # the committee failed the user → pay for the big one
+        # 4xx never fails over (T2): a dead first link breaks the whole chain.
+        # OpenAI has no credits (429 credit_balance_exhausted, proven 2026-12-15),
+        # so K3.1 leads; OpenAI catches only 5xx outages of the first two.
+        modelRefs:
+          - { model: k31-pro,         use_reasoning: true, reasoning_effort: max }
+          - { model: minimax-m4,      use_reasoning: true, reasoning_effort: max }
+          - { model: openai-flagship, use_reasoning: true, reasoning_effort: high }  # opportunistic: only on 5xx of the first two, and only once it has credits again
+
+      - name: hard_coding
+        priority: 250
+        rules:
+          operator: AND
+          conditions:
+            - { type: domain, name: coding }
+            - { type: complexity, name: needs_reasoning, label: hard }
+        modelRefs:
+          - { model: k31-pro,         use_reasoning: true, reasoning_effort: high }   # the architect designs
+          - { model: minimax-m4,      use_reasoning: true, reasoning_effort: medium }  # the executor implements
+          - { model: minimax-m3 }                                                     # floor: quota-death can never surface as an error
+
+      - name: feedback_escalation
+        priority: 240
+        rules:
+          operator: OR
+          conditions:
+            - { type: user_feedback, name: wrong_answer }
+        modelRefs:
+          - { model: minimax-m4,        use_reasoning: true, reasoning_effort: high }
+          - { model: minimax-m31-flash, use_reasoning: true, reasoning_effort: medium }
+        plugins:
+          # A wrong-answer flag means verify before answering again.
+          - type: system_prompt
+            configuration:
+              enabled: true
+              mode: insert
+              system_prompt: The user rejected the previous answer. Identify what was wrong, say so in one line, then answer with evidence. Do not repeat the rejected claim.
+
+      # ── Default lanes ────────────────────────────────────────────────
+      # modelRefs order is the failover chain: when a flat plan throttles and
+      # ejects, the lane falls through to the PAYG overflow models at the end.
+      - name: strong_default
+        priority: 100
+        rules:
+          operator: OR
+          conditions:
+            - { type: domain, name: coding }
+            - { type: domain, name: math }
+            - { type: domain, name: business }
+        modelRefs:
+          - { model: minimax-m4, use_reasoning: true, reasoning_effort: medium }  # flat plan: strongest model costs the same as the weakest
+          - { model: kimi-for-coding, use_reasoning: true, reasoning_effort: low }  # K2.8: the cheap Kimi tier, good at code
+          - { model: deepseek-flash }                               # flat fast, and NO 5-hour limit (weekly quota only)
+          - { model: minimax-m31-flash, use_reasoning: true, reasoning_effort: low }  # 5-hour-limited window
+          - { model: minimax-m3 }                                   # last resort; no effort key (M3 can't tune)
+        plugins:
+          # Cross-session memory: recall what worked (and failed) before.
+          - type: context
+            configuration:
+              enabled: true
+              sources:
+                - type: memory
+                  store: { auto: true }
+          # Identical agent-loop queries cost no quota.
+          - type: response_cache
+            configuration:
+              enabled: true
+              mode: exact
+              scope: user
+              ttl_seconds: 3600
+          # 2% shadowed against M4: the dashboard quantifies the quality delta
+          # of the default lane vs the strongest flat-rate model, live.
+          - type: router_replay
+            configuration:
+              enabled: true
+              cost_baseline_model: minimax-m4
+              shadow:
+                models: [minimax-m4]
+                sample_rate: 0.02
+                execution: { max_concurrency: 1, max_queue_size: 8, timeout: 30s }
+
+      - name: cheap_chat
+        priority: 50
+        rules:
+          operator: OR
+          conditions:
+            - { type: keyword, name: trivial_chat }
+        modelRefs:
+          - { model: deepseek-flash }                                            # fastest cheap answer on the plan
+          - { model: minimax-m31-flash, use_reasoning: true, reasoning_effort: low }
+          - { model: minimax-m3 }                                                # third: free of quotas entirely
+          - { model: kimi-for-coding-highspeed, use_reasoning: true, reasoning_effort: low }   # last resort only: thinking is forced; low is cheapest

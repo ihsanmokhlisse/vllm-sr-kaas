@@ -1,0 +1,17 @@
+vllm-sr-kaas
+Copyright 2026 ihsan mokhlisse
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Third-party components and inspirations:
+- vLLM Semantic Router (https://github.com/vllm-project/semantic-router),
+  Copyright vLLM Project, licensed under the Apache License, Version 2.0.
+  This distribution configures the upstream router without modifying its
+  source or forking its dashboard.
+- MiniMax-M4 / M3 / DeepSeek-Flash (via the MiniMax M Plan) and Kimi models
+  are accessed through their respective provider APIs under your own keys;
+  provider names and trademarks belong to their respective owners.

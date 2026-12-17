@@ -1,0 +1,22 @@
+# Knowledge backends registry (stack-owned — NOT router config).
+# The admin UI (vsr-admin, :8897) manages this file; ingestion and decisions
+# reference it. Remote RAG server later = change host/port here, nothing else.
+version: 1
+
+backends:
+  - name: memory
+    type: qdrant
+    host: vllm-sr-qdrant      # container on vllm-sr-data-network
+    port: 6334               # gRPC (router side); 6333 HTTP (admin side)
+    collection: memory       # managed by the router's memory pipeline
+    role: conversation-memory
+    status: live
+
+  - name: kb-ops
+    type: qdrant
+    host: vllm-sr-qdrant     # later: rag.internal host (remote server, phase 3)
+    port: 6334
+    collection: kb-ops
+    role: domain-knowledge
+    domains: [router-ops]
+    status: planned          # pilot: stack self-knowledge (docs/PRODUCT.md, README, TICKETS)

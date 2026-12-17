@@ -1,0 +1,11 @@
+# The shellbox with the tools a Rust build needs: a C toolchain for the build scripts, the
+# libraries the UI crate links against on Linux, and Tesseract for the OCR tests.
+FROM localhost/shellbox:latest
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential pkg-config \
+    libxkbcommon-dev libx11-dev libxrandr-dev libxi-dev libxcursor-dev libxinerama-dev \
+    libwayland-dev libssl-dev libgl1-mesa-dev libegl1-mesa-dev \
+    tesseract-ocr tesseract-ocr-deu tesseract-ocr-fra tesseract-ocr-spa \
+    && rm -rf /var/lib/apt/lists/*
+USER agent
